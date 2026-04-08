@@ -3,10 +3,10 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>喵喵智能助手</title>
+    <title>SuperMew 工作助手</title>
     <link rel="stylesheet" href="style.css">
     <!-- Fonts -->
-    <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700&family=Zcool+KuaiLe&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700&display=swap" rel="stylesheet">
     <!-- Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <!-- Markdown Parser -->
@@ -23,8 +23,8 @@
         <!-- Sidebar -->
         <aside class="sidebar">
             <div class="sidebar-header">
-                <div class="logo-icon">🐱</div>
-                <h2>喵喵助手</h2>
+                <div class="logo-icon"><i class="fas fa-briefcase"></i></div>
+                <h2>SuperMew</h2>
             </div>
             <nav class="sidebar-nav">
                 <button @click="handleNewChat" :class="['nav-btn', {active: activeNav === 'newChat'}]">
@@ -54,7 +54,7 @@
         <!-- Main Chat Area -->
         <main class="main-content">
             <div v-if="!isAuthenticated" class="auth-panel">
-                <h2>{{ authMode === 'login' ? '登录 SuperMew' : '注册 SuperMew' }}</h2>
+                <h2>{{ authMode === 'login' ? '登录工作助手' : '注册工作助手' }}</h2>
                 <p>登录后即可使用聊天和历史记录；管理员可管理文档知识库。</p>
                 <div class="auth-form">
                     <input v-model="authForm.username" type="text" placeholder="用户名" />
@@ -100,7 +100,10 @@
                             </button>
                         </div>
                         <div v-if="uploadProgress" class="upload-progress">
-                            {{ uploadProgress }}
+                            <div class="upload-progress-current">{{ uploadProgress }}</div>
+                            <div v-if="uploadProgressLines.length" class="upload-progress-lines">
+                                <div v-for="(line, idx) in uploadProgressLines" :key="idx" class="upload-progress-line">{{ line }}</div>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -193,7 +196,7 @@
                 <header class="chat-header">
                     <div class="header-info">
                         <div class="status-dot"></div>
-                        <span>喵喵在线中...</span>
+                        <span>助手在线中...</span>
                     </div>
                     <div class="header-actions">
                         <button class="icon-btn" title="更多"><i class="fas fa-ellipsis-h"></i></button>
@@ -202,9 +205,9 @@
 
                 <div class="chat-container" ref="chatContainer">
                 <div v-if="messages.length === 0" class="welcome-screen">
-                    <div class="big-avatar">🐱</div>
-                    <h3>你好呀！我是喵喵</h3>
-                    <p>我可以帮你写代码、回答问题，或者只是陪你聊天~ 喵！</p>
+                    <div class="big-avatar"><i class="fas fa-robot"></i></div>
+                    <h3>你好，我是 SuperMew</h3>
+                    <p>我可以帮你写代码、回答问题，也可以结合知识库处理工作内容。</p>
                 </div>
                 
                 <!-- Messages -->
@@ -368,7 +371,7 @@
                         @compositionstart="handleCompositionStart"
                         @compositionend="handleCompositionEnd"
                         @input="autoResize"
-                        placeholder="和喵喵说点什么吧... (Shift+Enter 换行)" 
+                        placeholder="输入你的问题或工作内容... (Shift+Enter 换行)" 
                         rows="1"
                         ref="textarea"
                     ></textarea>

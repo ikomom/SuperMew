@@ -1,4 +1,5 @@
-"""文本向量化服务 - 支持密集向量和稀疏向量（BM25），词表与 df 持久化 + 增量更新"""
+"""文本向量化服务 - 支持本地/远程密集向量和持久化 BM25 稀疏向量"""
+
 import json
 import math
 import os
@@ -7,12 +8,30 @@ import threading
 from collections import Counter
 from pathlib import Path
 
+import requests
 from dotenv import load_dotenv
+
+_DEFAULT_HF_HOME = Path(r"D:\Resource\huggingface")
+os.environ.setdefault("HF_HOME", os.getenv("EMBEDDING_HF_HOME", str(_DEFAULT_HF_HOME)))
+os.environ.setdefault(
+    "HUGGINGFACE_HUB_CACHE",
+    os.getenv("HUGGINGFACE_HUB_CACHE", str(Path(os.environ["HF_HOME"]) / "hub")),
+)
+os.environ.setdefault(
+    "SENTENCE_TRANSFORMERS_HOME",
+    os.getenv(
+        "SENTENCE_TRANSFORMERS_HOME",
+        str(Path(os.environ["HF_HOME"]) / "sentence_transformers"),
+    ),
+)
+
 from langchain_huggingface import HuggingFaceEmbeddings
 
 load_dotenv()
 
-_DEFAULT_STATE_PATH = Path(__file__).resolve().parent.parent / "data" / "bm25_state.json"
+_DEFAULT_STATE_PATH = (
+    Path(__file__).resolve().parent.parent / "data" / "bm25_state.json"
+)
 
 
 def _create_dense_embedder() -> HuggingFaceEmbeddings:
@@ -29,11 +48,21 @@ class EmbeddingService:
     """文本向量化服务 - 密集向量本地模型 + BM25 稀疏向量（持久化统计）"""
 
     def __init__(self, state_path: Path | str | None = None):
-        self._embedder = _create_dense_embedder()
-        self._state_path = Path(state_path or os.getenv("BM25_STATE_PATH", _DEFAULT_STATE_PATH))
+        self._backend = os.getenv("EMBEDDING_BACKEND", "local").strip().lower()
+        if self._backend not in {"local", "remote"}:
+            raise ValueError("EMBEDDING_BACKEND 只支持 local 或 remote")
+
+        self._embedder = _create_dense_embedder() if self._backend == "local" else None
+        self._base_url = (os.getenv("BASE_URL") or "").rstrip("/")
+        self._remote_model = os.getenv("EMBEDDER") or os.getenv(
+            "REMOTE_EMBEDDING_MODEL"
+        )
+        self._api_key = os.getenv("ARK_API_KEY")
+        self._state_path = Path(
+            state_path or os.getenv("BM25_STATE_PATH", _DEFAULT_STATE_PATH)
+        )
         self._lock = threading.Lock()
 
-        # BM25 参数
         self.k1 = 1.5
         self.b = 0.75
 
@@ -62,7 +91,9 @@ class EmbeddingService:
         if raw.get("version") != 1:
             return
         self._vocab = {str(k): int(v) for k, v in raw.get("vocab", {}).items()}
-        self._doc_freq = Counter({str(k): int(v) for k, v in raw.get("doc_freq", {}).items()})
+        self._doc_freq = Counter(
+            {str(k): int(v) for k, v in raw.get("doc_freq", {}).items()}
+        )
         self._total_docs = int(raw.get("total_docs", 0))
         self._sum_token_len = int(raw.get("sum_token_len", 0))
         if self._vocab:
@@ -84,14 +115,7 @@ class EmbeddingService:
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self._state_path)
 
-    def _persist(self) -> None:
-        with self._lock:
-            self._persist_unlocked()
-
     def increment_add_documents(self, texts: list[str]) -> None:
-        """
-        将每个 text 视为 BM25 中的一篇文档（与当前 chunk 写入粒度一致），增量更新 N / df / 长度和。
-        """
         if not texts:
             return
         with self._lock:
@@ -109,10 +133,6 @@ class EmbeddingService:
             self._persist_unlocked()
 
     def increment_remove_documents(self, texts: list[str]) -> None:
-        """
-        从语料统计中移除与 increment_add_documents 对称的文档集合（如删除某文件的全部 chunk 文本）。
-        词表索引不回收，避免与 Milvus 中仍可能存在的旧稀疏向量维度冲突。
-        """
         if not texts:
             return
         with self._lock:
@@ -133,10 +153,42 @@ class EmbeddingService:
     def get_embeddings(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
+        if self._backend == "local":
+            try:
+                if self._embedder is None:
+                    raise Exception("本地 embedding 尚未初始化")
+                return self._embedder.embed_documents(texts)
+            except Exception as e:
+                raise Exception(f"本地嵌入模型调用失败: {str(e)}") from e
+
+        if not self._base_url or not self._remote_model or not self._api_key:
+            raise Exception(
+                "远程 embedding 缺少 BASE_URL、EMBEDDER/REMOTE_EMBEDDING_MODEL 或 ARK_API_KEY 配置"
+            )
+
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        data = {"model": self._remote_model, "input": texts, "encoding_format": "float"}
+
         try:
-            return self._embedder.embed_documents(texts)
-        except Exception as e:
-            raise Exception(f"本地嵌入模型调用失败: {str(e)}") from e
+            response = requests.post(
+                f"{self._base_url}/embeddings",
+                headers=headers,
+                json=data,
+                timeout=30,
+            )
+            response.raise_for_status()
+            result = response.json()
+            return [item["embedding"] for item in result["data"]]
+        except requests.HTTPError as e:
+            body = e.response.text[:1000] if e.response is not None else ""
+            raise Exception(
+                f"远程嵌入调用失败: HTTP {e.response.status_code if e.response is not None else 'unknown'}; model={self._remote_model}; response={body}"
+            ) from e
+        except requests.RequestException as e:
+            raise Exception(f"远程嵌入调用失败: {str(e)}") from e
 
     def tokenize(self, text: str) -> list[str]:
         text = text.lower()
@@ -202,18 +254,21 @@ class EmbeddingService:
             out: list[dict] = []
             any_new_vocab = False
             for text in texts:
-                sparse_vector, vocab_changed = self._sparse_vector_for_text_unlocked(text)
+                sparse_vector, vocab_changed = self._sparse_vector_for_text_unlocked(
+                    text
+                )
                 out.append(sparse_vector)
                 any_new_vocab = any_new_vocab or vocab_changed
             if any_new_vocab:
                 self._persist_unlocked()
         return out
 
-    def get_all_embeddings(self, texts: list[str]) -> tuple[list[list[float]], list[dict]]:
+    def get_all_embeddings(
+        self, texts: list[str]
+    ) -> tuple[list[list[float]], list[dict]]:
         dense_embeddings = self.get_embeddings(texts)
         sparse_embeddings = self.get_sparse_embeddings(texts)
         return dense_embeddings, sparse_embeddings
 
 
-# 全进程唯一实例：写入与检索共用同一份 BM25 持久化状态
 embedding_service = EmbeddingService()

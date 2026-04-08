@@ -15,11 +15,13 @@ Agent的项目记录，方便后续持续更新与展示。
 ```bash
 # 方式 A：推荐（uv）
 uv sync
+docker compose up -d
 
 # 运行服务
 uv run python backend/app.py
-# 或
-uv run uvicorn backend.app:app --host 0.0.0.0 --port 8000 --reload
+# 热重载（先切到 backend/ 目录）
+cd backend
+uv run uvicorn app:app --host 0.0.0.0 --port 8000 --reload
 ```
 
 ```bash
@@ -28,11 +30,13 @@ python -m venv .venv
 source .venv/bin/activate
 pip install -U pip
 pip install -e .
+docker compose up -d
 
 # 运行服务
 python backend/app.py
-# 或
-uvicorn backend.app:app --host 0.0.0.0 --port 8000 --reload
+# 热重载（先切到 backend/ 目录）
+cd backend
+uvicorn app:app --host 0.0.0.0 --port 8000 --reload
 ```
 
 ### 3) 创建 `.env` 文件
@@ -42,16 +46,22 @@ uvicorn backend.app:app --host 0.0.0.0 --port 8000 --reload
 # ===== Model =====
 ARK_API_KEY=your_ark_api_key
 MODEL=your_model_name
+GRADE_MODEL=your_grade_model_name
 BASE_URL=https://your-llm-endpoint/v1
 
-# ===== 本地稠密向量（langchain_huggingface，默认 BAAI/bge-m3）=====
+# ===== 稠密向量 =====
+EMBEDDING_BACKEND=local
 EMBEDDING_MODEL=BAAI/bge-m3
 EMBEDDING_DEVICE=cpu
+EMBEDDING_HF_HOME=D:\Resource\huggingface
 DENSE_EMBEDDING_DIM=1024
 
+# 仅当 EMBEDDING_BACKEND=remote 时使用
+EMBEDDER=text-embedding-v4
+
 # ===== Rerank (可选，不配则自动降级) =====
-RERANK_MODEL=your_rerank_model
-RERANK_BINDING_HOST=https://your-rerank-host
+RERANK_MODEL=qwen3-vl-rerank
+RERANK_BINDING_HOST=https://dashscope.aliyuncs.com
 RERANK_API_KEY=your_rerank_api_key
 
 # ===== Milvus =====
@@ -79,6 +89,19 @@ AMAP_API_KEY=your_amap_api_key
 
 ```
 
+embedding 后端支持两种模式：
+
+- `EMBEDDING_BACKEND=local`：使用本地 HuggingFace 模型，默认缓存目录为 `D:\Resource\huggingface`；如果你想改目录，可覆盖 `EMBEDDING_HF_HOME`。
+- `EMBEDDING_BACKEND=remote`：使用 OpenAI 兼容 `/embeddings` 接口，此时需要额外配置 `EMBEDDER`，例如百炼可用 `text-embedding-v4`。
+
+本地模式默认会把 `HF_HOME`、`HUGGINGFACE_HUB_CACHE`、`SENTENCE_TRANSFORMERS_HOME` 指到 `EMBEDDING_HF_HOME`，避免模型默认下载到系统盘。
+
+如果使用阿里云百炼 rerank：
+
+- `RERANK_MODEL=qwen3-vl-rerank` 或 `gte-rerank-v2`
+- `RERANK_BINDING_HOST=https://dashscope.aliyuncs.com`
+- 不要写 `compatible-mode/v1`；代码会自动切到百炼官方 rerank 地址 `https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank`
+
 ### 4) Docker 部署（数据库 + 缓存 + 向量库）
 当前仓库的 `docker-compose.yml` 同时承载业务依赖与 Milvus 依赖：
 - 业务依赖：`postgres`、`redis`
@@ -105,10 +128,16 @@ docker compose logs -f standalone
 - Attu：`8080`
 
 ### 5) 启动应用并访问
-在 Milvus 启动后，运行后端应用：
+在 `docker compose up -d` 完成后，运行后端应用：
 
 ```bash
-uv run uvicorn backend.app:app --host 0.0.0.0 --port 8000 --reload
+uv run python backend/app.py
+```
+
+如需热重载，请先进入 `backend/` 目录再执行：
+
+```bash
+uv run uvicorn app:app --host 0.0.0.0 --port 8000 --reload
 ```
 
 浏览器访问：

@@ -17,6 +17,8 @@ createApp({
             selectedFile: null,
             isUploading: false,
             uploadProgress: '',
+            uploadProgressLines: [],
+            uploadProgressController: null,
             token: localStorage.getItem('accessToken') || '',
             currentUser: null,
             authMode: 'login',
@@ -152,7 +154,67 @@ createApp({
             this.documents = [];
             this.activeNav = 'newChat';
             this.showHistorySidebar = false;
+            this.closeUploadProgressStream();
             localStorage.removeItem('accessToken');
+        },
+
+        pushUploadProgressLine(text) {
+            if (!text) return;
+            this.uploadProgressLines.push(text);
+            if (this.uploadProgressLines.length > 12) {
+                this.uploadProgressLines = this.uploadProgressLines.slice(-12);
+            }
+            this.uploadProgress = text;
+        },
+
+        closeUploadProgressStream() {
+            if (this.uploadProgressController) {
+                this.uploadProgressController.abort();
+                this.uploadProgressController = null;
+            }
+        },
+
+        async listenUploadProgress(uploadId) {
+            this.closeUploadProgressStream();
+            this.uploadProgressController = new AbortController();
+            const response = await this.authFetch(`/documents/upload/progress/${encodeURIComponent(uploadId)}`, {
+                headers: { 'Accept': 'text/event-stream' },
+                signal: this.uploadProgressController.signal,
+            });
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
+
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+
+                let eventEndIndex;
+                while ((eventEndIndex = buffer.indexOf('\n\n')) !== -1) {
+                    const eventStr = buffer.slice(0, eventEndIndex);
+                    buffer = buffer.slice(eventEndIndex + 2);
+
+                    if (!eventStr.startsWith('data: ')) continue;
+                    const dataStr = eventStr.slice(6);
+                    if (dataStr === '[DONE]') {
+                        this.closeUploadProgressStream();
+                        return;
+                    }
+
+                    try {
+                        const data = JSON.parse(dataStr);
+                        const detail = data.detail ? ` - ${data.detail}` : '';
+                        this.pushUploadProgressLine(`${data.label || data.stage || '处理中'}${detail}`);
+                    } catch (e) {
+                        console.warn('Upload SSE parse error:', e);
+                    }
+                }
+            }
         },
 
         handleCompositionStart() {
@@ -421,6 +483,7 @@ createApp({
             if (files && files.length > 0) {
                 this.selectedFile = files[0];
                 this.uploadProgress = '';
+                this.uploadProgressLines = [];
             }
         },
 
@@ -431,13 +494,25 @@ createApp({
             }
 
             this.isUploading = true;
-            this.uploadProgress = '正在上传...';
+            this.uploadProgress = '正在准备上传...';
+            this.uploadProgressLines = [];
 
             try {
+                const uploadId = (window.crypto && crypto.randomUUID)
+                    ? crypto.randomUUID()
+                    : `upload_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+                const progressPromise = this.listenUploadProgress(uploadId).catch(error => {
+                    if (error && error.name !== 'AbortError') {
+                        this.pushUploadProgressLine('进度流连接失败：' + error.message);
+                    }
+                });
+                await new Promise(resolve => setTimeout(resolve, 100));
+
                 const formData = new FormData();
                 formData.append('file', this.selectedFile);
+                this.pushUploadProgressLine(`开始上传文件 - ${this.selectedFile.name}`);
 
-                const response = await this.authFetch('/documents/upload', {
+                const response = await this.authFetch(`/documents/upload?upload_id=${encodeURIComponent(uploadId)}`, {
                     method: 'POST',
                     body: formData
                 });
@@ -448,7 +523,10 @@ createApp({
                 }
 
                 const data = await response.json();
-                this.uploadProgress = data.message;
+                await progressPromise;
+                if (this.uploadProgressLines[this.uploadProgressLines.length - 1] !== data.message) {
+                    this.pushUploadProgressLine(data.message);
+                }
 
                 this.selectedFile = null;
                 if (this.$refs.fileInput) {
@@ -459,11 +537,13 @@ createApp({
 
                 setTimeout(() => {
                     this.uploadProgress = '';
+                    this.uploadProgressLines = [];
                 }, 3000);
 
             } catch (error) {
-                this.uploadProgress = '上传失败：' + error.message;
+                this.pushUploadProgressLine('上传失败：' + error.message);
             } finally {
+                this.closeUploadProgressStream();
                 this.isUploading = false;
             }
         },

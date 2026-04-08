@@ -1,16 +1,16 @@
 :root {
-    --primary-color: #ff9e99;
-    --primary-light: #ffb7b2;
-    --secondary-color: #ffdac1;
-    --accent-color: #e2f0cb;
-    --bg-color: #fff5f5;
-    --text-color: #6d6875;
-    --text-light: #a5a5a5;
+    --primary-color: #4b6488;
+    --primary-light: #6e86aa;
+    --secondary-color: #d9e3ef;
+    --accent-color: #e9eff6;
+    --bg-color: #f3f5f8;
+    --text-color: #223045;
+    --text-light: #708096;
     --white: #ffffff;
-    --sidebar-bg: #fff0f0;
-    --bot-msg-bg: #f0f8ff;
-    --user-msg-bg: #ffb7b2;
-    --shadow: 0 8px 24px rgba(255, 183, 178, 0.2);
+    --sidebar-bg: #e9eef5;
+    --bot-msg-bg: #eef3f8;
+    --user-msg-bg: #4b6488;
+    --shadow: 0 12px 30px rgba(34, 48, 69, 0.12);
     --border-radius: 20px;
     --transition: all 0.3s ease;
 }
@@ -29,11 +29,9 @@ body {
     display: flex;
     justify-content: center;
     align-items: center;
-    background-image: 
-        radial-gradient(#ffdac1 2px, transparent 2px),
-        radial-gradient(#e2f0cb 2px, transparent 2px);
-    background-size: 30px 30px;
-    background-position: 0 0, 15px 15px;
+    background-image:
+        linear-gradient(135deg, rgba(75, 100, 136, 0.05), transparent 45%),
+        linear-gradient(0deg, rgba(255, 255, 255, 0.7), rgba(255, 255, 255, 0.7));
     overflow: hidden;
 }
 
@@ -69,22 +67,24 @@ body {
 }
 
 .logo-icon {
-    font-size: 2rem;
+    font-size: 1.25rem;
     background: var(--white);
     width: 50px;
     height: 50px;
     display: flex;
     align-items: center;
     justify-content: center;
-    border-radius: 50%;
+    border-radius: 14px;
     box-shadow: 0 4px 10px rgba(0,0,0,0.05);
-    animation: bounce 3s infinite;
+    color: var(--primary-color);
 }
 
 .sidebar-header h2 {
-    font-family: 'Zcool KuaiLe', cursive;
+    font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif;
     color: var(--primary-color);
-    font-size: 1.5rem;
+    font-size: 1.2rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
 }
 
 .sidebar-nav {
@@ -135,8 +135,8 @@ body {
     width: 100%;
     padding: 12px;
     border: none;
-    background-color: #ffe5e5;
-    color: #ff6b6b;
+    background-color: #f2e7e7;
+    color: #a55252;
     border-radius: 15px;
     cursor: pointer;
     font-weight: 600;
@@ -148,7 +148,7 @@ body {
 }
 
 .danger-btn:hover {
-    background-color: #ffcccc;
+    background-color: #ead8d8;
 }
 
 .logout-btn {
@@ -261,9 +261,9 @@ body {
 .status-dot {
     width: 10px;
     height: 10px;
-    background-color: #90ee90;
+    background-color: #67a37a;
     border-radius: 50%;
-    box-shadow: 0 0 5px #90ee90;
+    box-shadow: 0 0 5px rgba(103, 163, 122, 0.55);
 }
 
 .icon-btn {
@@ -301,9 +301,9 @@ body {
 }
 
 .big-avatar {
-    font-size: 5rem;
+    font-size: 4.25rem;
     margin-bottom: 20px;
-    animation: float 3s ease-in-out infinite;
+    color: var(--primary-color);
 }
 
 .welcome-screen h3 {
@@ -396,7 +396,7 @@ body {
 }
 
 .source-item {
-    background: rgba(255, 255, 255, 0.6);
+    background: rgba(255, 255, 255, 0.72);
     padding: 6px 8px;
     border-radius: 8px;
     border: 1px solid rgba(0, 0, 0, 0.03);
@@ -492,7 +492,7 @@ body {
 .input-area:focus-within {
     border-color: var(--primary-light);
     background-color: var(--white);
-    box-shadow: 0 4px 15px rgba(255, 183, 178, 0.15);
+    box-shadow: 0 4px 15px rgba(75, 100, 136, 0.16);
 }
 
 .attach-btn {
@@ -534,12 +534,12 @@ textarea {
     justify-content: center;
     cursor: pointer;
     transition: var(--transition);
-    box-shadow: 0 4px 10px rgba(255, 158, 153, 0.3);
+    box-shadow: 0 4px 10px rgba(75, 100, 136, 0.28);
 }
 
 .send-btn:hover {
     transform: scale(1.1) rotate(-10deg);
-    background-color: #ff8e89;
+    background-color: #3e5678;
 }
 
 .footer-text {
@@ -707,7 +707,7 @@ textarea {
 }
 
 .history-item:hover {
-    background-color: #fff0f0;
+    background-color: #edf2f8;
     border-color: var(--primary-light);
     transform: translateX(-3px);
 }
@@ -758,8 +758,8 @@ textarea {
 }
 
 .history-delete-btn:hover {
-    background-color: rgba(255, 107, 107, 0.1);
-    color: #ff6b6b;
+    background-color: rgba(165, 82, 82, 0.12);
+    color: #a55252;
 }
 
 .history-item.active .history-delete-btn {
@@ -839,7 +839,7 @@ textarea {
 
 .upload-btn:hover {
     transform: translateY(-2px);
-    box-shadow: 0 6px 20px rgba(255, 158, 153, 0.3);
+    box-shadow: 0 6px 20px rgba(75, 100, 136, 0.24);
 }
 
 .selected-file {
@@ -875,7 +875,7 @@ textarea {
 .btn-primary:hover:not(:disabled) {
     background-color: var(--primary-light);
     transform: translateY(-2px);
-    box-shadow: 0 4px 12px rgba(255, 158, 153, 0.3);
+    box-shadow: 0 4px 12px rgba(75, 100, 136, 0.24);
 }
 
 .btn-primary:disabled {
@@ -900,12 +900,12 @@ textarea {
 }
 
 .btn-secondary:hover {
-    background-color: #ffcda3;
+    background-color: #c7d5e5;
     transform: translateY(-2px);
 }
 
 .btn-danger {
-    background-color: #ff6b6b;
+    background-color: #b85c5c;
     color: var(--white);
     border: none;
     padding: 8px 15px;
@@ -919,9 +919,9 @@ textarea {
 }
 
 .btn-danger:hover {
-    background-color: #ff5252;
+    background-color: #a44f4f;
     transform: translateY(-2px);
-    box-shadow: 0 4px 12px rgba(255, 107, 107, 0.3);
+    box-shadow: 0 4px 12px rgba(184, 92, 92, 0.24);
 }
 
 .upload-progress {
@@ -931,6 +931,31 @@ textarea {
     color: var(--text-color);
     font-size: 0.9rem;
     border-left: 4px solid var(--primary-color);
+}
+
+.upload-progress-current {
+    font-weight: 600;
+}
+
+.upload-progress-lines {
+    margin-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+}
+
+.upload-progress-line {
+    color: var(--text-light);
+    line-height: 1.5;
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(75, 100, 136, 0.08);
+}
+
+.upload-progress-line:last-child {
+    border-bottom: none;
+    padding-bottom: 0;
 }
 
 .loading-indicator {
@@ -1160,11 +1185,11 @@ textarea {
 
 /* Stop button */
 .stop-btn {
-    background-color: #ff6b6b !important;
-    box-shadow: 0 4px 10px rgba(255, 107, 107, 0.3) !important;
+    background-color: #b85c5c !important;
+    box-shadow: 0 4px 10px rgba(184, 92, 92, 0.24) !important;
 }
 
 .stop-btn:hover {
-    background-color: #ee5a5a !important;
+    background-color: #a44f4f !important;
     transform: scale(1.1) !important;
 }

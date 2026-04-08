@@ -2,6 +2,9 @@ from collections import defaultdict
 from typing import List, Tuple, Dict, Any
 import os
 import json
+import logging
+import time
+from urllib.parse import urlparse
 import requests
 from dotenv import load_dotenv
 
@@ -11,6 +14,8 @@ from parent_chunk_store import ParentChunkStore
 from langchain.chat_models import init_chat_model
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 ARK_API_KEY = os.getenv("ARK_API_KEY")
 MODEL = os.getenv("MODEL")
@@ -29,26 +34,73 @@ _parent_chunk_store = ParentChunkStore()
 _stepback_model = None
 
 
+def _is_dashscope_rerank_model(model_name: str | None) -> bool:
+    return (model_name or "").strip() in {"qwen3-vl-rerank", "gte-rerank-v2"}
+
+
 def _get_rerank_endpoint() -> str:
     if not RERANK_BINDING_HOST:
         return ""
     host = RERANK_BINDING_HOST.strip().rstrip("/")
+    parsed = urlparse(host)
+    if parsed.netloc == "dashscope.aliyuncs.com":
+        return f"{parsed.scheme or 'https'}://{parsed.netloc}/api/v1/services/rerank/text-rerank/text-rerank"
     return host if host.endswith("/v1/rerank") else f"{host}/v1/rerank"
 
 
-def _merge_to_parent_level(docs: List[dict], threshold: int = 2) -> Tuple[List[dict], int]:
+def _build_rerank_payload(query: str, docs_with_rank: List[dict], top_k: int) -> dict:
+    documents = [doc.get("text", "") for doc in docs_with_rank]
+    if _is_dashscope_rerank_model(RERANK_MODEL):
+        return {
+            "model": RERANK_MODEL,
+            "input": {
+                "query": {"text": query},
+                "documents": [{"text": text} for text in documents],
+            },
+            "parameters": {
+                "top_n": min(top_k, len(docs_with_rank)),
+                "return_documents": False,
+            },
+        }
+    return {
+        "model": RERANK_MODEL,
+        "query": query,
+        "documents": documents,
+        "top_n": min(top_k, len(docs_with_rank)),
+        "return_documents": False,
+    }
+
+
+def _extract_rerank_items(payload: dict) -> list[dict]:
+    if isinstance(payload.get("results"), list):
+        return payload.get("results", [])
+    output = payload.get("output", {})
+    if isinstance(output, dict) and isinstance(output.get("results"), list):
+        return output.get("results", [])
+    return []
+
+
+def _merge_to_parent_level(
+    docs: List[dict], threshold: int = 2
+) -> Tuple[List[dict], int]:
     groups: Dict[str, List[dict]] = defaultdict(list)
     for doc in docs:
         parent_id = (doc.get("parent_chunk_id") or "").strip()
         if parent_id:
             groups[parent_id].append(doc)
 
-    merge_parent_ids = [parent_id for parent_id, children in groups.items() if len(children) >= threshold]
+    merge_parent_ids = [
+        parent_id
+        for parent_id, children in groups.items()
+        if len(children) >= threshold
+    ]
     if not merge_parent_ids:
         return docs, 0
 
     parent_docs = _parent_chunk_store.get_documents_by_ids(merge_parent_ids)
-    parent_map = {item.get("chunk_id", ""): item for item in parent_docs if item.get("chunk_id")}
+    parent_map = {
+        item.get("chunk_id", ""): item for item in parent_docs if item.get("chunk_id")
+    }
 
     merged_docs: List[dict] = []
     merged_count = 0
@@ -60,7 +112,9 @@ def _merge_to_parent_level(docs: List[dict], threshold: int = 2) -> Tuple[List[d
         parent_doc = dict(parent_map[parent_id])
         score = doc.get("score")
         if score is not None:
-            parent_doc["score"] = max(float(parent_doc.get("score", score)), float(score))
+            parent_doc["score"] = max(
+                float(parent_doc.get("score", score)), float(score)
+            )
         parent_doc["merged_from_children"] = True
         parent_doc["merged_child_count"] = len(groups[parent_id])
         merged_docs.append(parent_doc)
@@ -69,7 +123,11 @@ def _merge_to_parent_level(docs: List[dict], threshold: int = 2) -> Tuple[List[d
     deduped: List[dict] = []
     seen = set()
     for item in merged_docs:
-        key = item.get("chunk_id") or (item.get("filename"), item.get("page_number"), item.get("text"))
+        key = item.get("chunk_id") or (
+            item.get("filename"),
+            item.get("page_number"),
+            item.get("text"),
+        )
         if key in seen:
             continue
         seen.add(key)
@@ -78,7 +136,9 @@ def _merge_to_parent_level(docs: List[dict], threshold: int = 2) -> Tuple[List[d
     return deduped, merged_count
 
 
-def _auto_merge_documents(docs: List[dict], top_k: int) -> Tuple[List[dict], Dict[str, Any]]:
+def _auto_merge_documents(
+    docs: List[dict], top_k: int
+) -> Tuple[List[dict], Dict[str, Any]]:
     if not AUTO_MERGE_ENABLED or not docs:
         return docs[:top_k], {
             "auto_merge_enabled": AUTO_MERGE_ENABLED,
@@ -89,8 +149,12 @@ def _auto_merge_documents(docs: List[dict], top_k: int) -> Tuple[List[dict], Dic
         }
 
     # 两段自动合并：L3->L2，再 L2->L1。
-    merged_docs, merged_count_l3_l2 = _merge_to_parent_level(docs, threshold=AUTO_MERGE_THRESHOLD)
-    merged_docs, merged_count_l2_l1 = _merge_to_parent_level(merged_docs, threshold=AUTO_MERGE_THRESHOLD)
+    merged_docs, merged_count_l3_l2 = _merge_to_parent_level(
+        docs, threshold=AUTO_MERGE_THRESHOLD
+    )
+    merged_docs, merged_count_l2_l1 = _merge_to_parent_level(
+        merged_docs, threshold=AUTO_MERGE_THRESHOLD
+    )
 
     merged_docs.sort(key=lambda item: item.get("score", 0.0), reverse=True)
     merged_docs = merged_docs[:top_k]
@@ -105,7 +169,9 @@ def _auto_merge_documents(docs: List[dict], top_k: int) -> Tuple[List[dict], Dic
     }
 
 
-def _rerank_documents(query: str, docs: List[dict], top_k: int) -> Tuple[List[dict], Dict[str, Any]]:
+def _rerank_documents(
+    query: str, docs: List[dict], top_k: int
+) -> Tuple[List[dict], Dict[str, Any]]:
     docs_with_rank = [{**doc, "rrf_rank": i} for i, doc in enumerate(docs, 1)]
     meta: Dict[str, Any] = {
         "rerank_enabled": bool(RERANK_MODEL and RERANK_API_KEY and RERANK_BINDING_HOST),
@@ -118,13 +184,9 @@ def _rerank_documents(query: str, docs: List[dict], top_k: int) -> Tuple[List[di
     if not docs_with_rank or not meta["rerank_enabled"]:
         return docs_with_rank[:top_k], meta
 
-    payload = {
-        "model": RERANK_MODEL,
-        "query": query,
-        "documents": [doc.get("text", "") for doc in docs_with_rank],
-        "top_n": min(top_k, len(docs_with_rank)),
-        "return_documents": False,
-    }
+    payload = _build_rerank_payload(
+        query=query, docs_with_rank=docs_with_rank, top_k=top_k
+    )
 
     headers = {
         "Content-Type": "application/json",
@@ -142,7 +204,7 @@ def _rerank_documents(query: str, docs: List[dict], top_k: int) -> Tuple[List[di
             meta["rerank_error"] = f"HTTP {response.status_code}: {response.text}"
             return docs_with_rank[:top_k], meta
 
-        items = response.json().get("results", [])
+        items = _extract_rerank_items(response.json())
         reranked = []
         for item in items:
             idx = item.get("index")
@@ -158,7 +220,13 @@ def _rerank_documents(query: str, docs: List[dict], top_k: int) -> Tuple[List[di
 
         meta["rerank_error"] = "empty_rerank_results"
         return docs_with_rank[:top_k], meta
-    except (requests.RequestException, json.JSONDecodeError, KeyError, ValueError, TypeError) as e:
+    except (
+        requests.RequestException,
+        json.JSONDecodeError,
+        KeyError,
+        ValueError,
+        TypeError,
+    ) as e:
         meta["rerank_error"] = str(e)
         return docs_with_rank[:top_k], meta
 
@@ -188,7 +256,12 @@ def _generate_step_back_question(query: str) -> str:
         f"用户问题：{query}"
     )
     try:
-        return (model.invoke(prompt).content or "").strip()
+        started_at = time.perf_counter()
+        result = (model.invoke(prompt).content or "").strip()
+        logger.info(
+            "[RAG] step_back_question done in %.2fs", time.perf_counter() - started_at
+        )
+        return result
     except Exception:
         return ""
 
@@ -203,7 +276,12 @@ def _answer_step_back_question(step_back_question: str) -> str:
         f"退步问题：{step_back_question}"
     )
     try:
-        return (model.invoke(prompt).content or "").strip()
+        started_at = time.perf_counter()
+        result = (model.invoke(prompt).content or "").strip()
+        logger.info(
+            "[RAG] step_back_answer done in %.2fs", time.perf_counter() - started_at
+        )
+        return result
     except Exception:
         return ""
 
@@ -219,12 +297,18 @@ def generate_hypothetical_document(query: str) -> str:
         f"用户问题：{query}"
     )
     try:
-        return (model.invoke(prompt).content or "").strip()
+        started_at = time.perf_counter()
+        result = (model.invoke(prompt).content or "").strip()
+        logger.info(
+            "[RAG] hyde_document done in %.2fs", time.perf_counter() - started_at
+        )
+        return result
     except Exception:
         return ""
 
 
 def step_back_expand(query: str) -> dict:
+    started_at = time.perf_counter()
     step_back_question = _generate_step_back_question(query)
     step_back_answer = _answer_step_back_question(step_back_question)
     if step_back_question or step_back_answer:
@@ -235,6 +319,12 @@ def step_back_expand(query: str) -> dict:
         )
     else:
         expanded_query = query
+    logger.info(
+        "[RAG] step_back_expand done in %.2fs has_question=%s has_answer=%s",
+        time.perf_counter() - started_at,
+        bool(step_back_question),
+        bool(step_back_answer),
+    )
     return {
         "step_back_question": step_back_question,
         "step_back_answer": step_back_answer,
@@ -245,45 +335,115 @@ def step_back_expand(query: str) -> dict:
 def retrieve_documents(query: str, top_k: int = 5) -> Dict[str, Any]:
     candidate_k = max(top_k * 3, top_k)
     filter_expr = f"chunk_level == {LEAF_RETRIEVE_LEVEL}"
+    retrieve_started_at = time.perf_counter()
     try:
+        embed_started_at = time.perf_counter()
         dense_embeddings = _embedding_service.get_embeddings([query])
         dense_embedding = dense_embeddings[0]
         sparse_embedding = _embedding_service.get_sparse_embedding(query)
+        logger.info(
+            "[RAG] embeddings ready in %.2fs", time.perf_counter() - embed_started_at
+        )
 
+        milvus_started_at = time.perf_counter()
         retrieved = _milvus_manager.hybrid_retrieve(
             dense_embedding=dense_embedding,
             sparse_embedding=sparse_embedding,
             top_k=candidate_k,
             filter_expr=filter_expr,
         )
-        reranked, rerank_meta = _rerank_documents(query=query, docs=retrieved, top_k=top_k)
+        logger.info(
+            "[RAG] hybrid_retrieve got %d docs in %.2fs",
+            len(retrieved),
+            time.perf_counter() - milvus_started_at,
+        )
+        rerank_started_at = time.perf_counter()
+        reranked, rerank_meta = _rerank_documents(
+            query=query, docs=retrieved, top_k=top_k
+        )
+        logger.info(
+            "[RAG] rerank applied=%s candidate=%s top=%d in %.2fs",
+            rerank_meta.get("rerank_applied"),
+            rerank_meta.get("candidate_count"),
+            len(reranked),
+            time.perf_counter() - rerank_started_at,
+        )
+        merge_started_at = time.perf_counter()
         merged_docs, merge_meta = _auto_merge_documents(docs=reranked, top_k=top_k)
+        logger.info(
+            "[RAG] auto_merge applied=%s replaced=%s in %.2fs",
+            merge_meta.get("auto_merge_applied"),
+            merge_meta.get("auto_merge_replaced_chunks"),
+            time.perf_counter() - merge_started_at,
+        )
         rerank_meta["retrieval_mode"] = "hybrid"
         rerank_meta["candidate_k"] = candidate_k
         rerank_meta["leaf_retrieve_level"] = LEAF_RETRIEVE_LEVEL
         rerank_meta.update(merge_meta)
+        logger.info(
+            "[RAG] retrieve_documents mode=hybrid total=%.2fs query=%r",
+            time.perf_counter() - retrieve_started_at,
+            query[:80],
+        )
         return {"docs": merged_docs, "meta": rerank_meta}
-    except Exception:
+    except Exception as exc:
+        logger.warning("[RAG] hybrid_retrieve failed, fallback to dense: %s", exc)
         try:
+            embed_started_at = time.perf_counter()
             dense_embeddings = _embedding_service.get_embeddings([query])
             dense_embedding = dense_embeddings[0]
+            logger.info(
+                "[RAG] dense fallback embeddings ready in %.2fs",
+                time.perf_counter() - embed_started_at,
+            )
+            milvus_started_at = time.perf_counter()
             retrieved = _milvus_manager.dense_retrieve(
                 dense_embedding=dense_embedding,
                 top_k=candidate_k,
                 filter_expr=filter_expr,
             )
-            reranked, rerank_meta = _rerank_documents(query=query, docs=retrieved, top_k=top_k)
+            logger.info(
+                "[RAG] dense_retrieve got %d docs in %.2fs",
+                len(retrieved),
+                time.perf_counter() - milvus_started_at,
+            )
+            rerank_started_at = time.perf_counter()
+            reranked, rerank_meta = _rerank_documents(
+                query=query, docs=retrieved, top_k=top_k
+            )
+            logger.info(
+                "[RAG] dense fallback rerank applied=%s candidate=%s top=%d in %.2fs",
+                rerank_meta.get("rerank_applied"),
+                rerank_meta.get("candidate_count"),
+                len(reranked),
+                time.perf_counter() - rerank_started_at,
+            )
+            merge_started_at = time.perf_counter()
             merged_docs, merge_meta = _auto_merge_documents(docs=reranked, top_k=top_k)
+            logger.info(
+                "[RAG] dense fallback auto_merge applied=%s replaced=%s in %.2fs",
+                merge_meta.get("auto_merge_applied"),
+                merge_meta.get("auto_merge_replaced_chunks"),
+                time.perf_counter() - merge_started_at,
+            )
             rerank_meta["retrieval_mode"] = "dense_fallback"
             rerank_meta["candidate_k"] = candidate_k
             rerank_meta["leaf_retrieve_level"] = LEAF_RETRIEVE_LEVEL
             rerank_meta.update(merge_meta)
+            logger.info(
+                "[RAG] retrieve_documents mode=dense_fallback total=%.2fs query=%r",
+                time.perf_counter() - retrieve_started_at,
+                query[:80],
+            )
             return {"docs": merged_docs, "meta": rerank_meta}
-        except Exception:
+        except Exception as fallback_exc:
+            logger.exception("[RAG] retrieve_documents failed: %s", fallback_exc)
             return {
                 "docs": [],
                 "meta": {
-                    "rerank_enabled": bool(RERANK_MODEL and RERANK_API_KEY and RERANK_BINDING_HOST),
+                    "rerank_enabled": bool(
+                        RERANK_MODEL and RERANK_API_KEY and RERANK_BINDING_HOST
+                    ),
                     "rerank_applied": False,
                     "rerank_model": RERANK_MODEL,
                     "rerank_endpoint": _get_rerank_endpoint(),

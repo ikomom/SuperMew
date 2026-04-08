@@ -1,20 +1,31 @@
+import asyncio
 import json
+import logging
 import os
 import re
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from agent import chat_with_agent, chat_with_agent_stream, storage
-from auth import authenticate_user, create_access_token, get_current_user, get_db, get_password_hash, require_admin, resolve_role
+from auth import (
+    authenticate_user,
+    create_access_token,
+    get_current_user,
+    get_db,
+    get_password_hash,
+    require_admin,
+    resolve_role,
+)
 from document_loader import DocumentLoader
 from embedding import embedding_service
 from milvus_client import MilvusManager
 from milvus_writer import MilvusWriter
 from models import User
 from parent_chunk_store import ParentChunkStore
+from upload_progress import upload_progress_bus
 from schemas import (
     AuthResponse,
     ChatRequest,
@@ -37,10 +48,14 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR.parent / "data"
 UPLOAD_DIR = DATA_DIR / "documents"
 
+logger = logging.getLogger(__name__)
+
 loader = DocumentLoader()
 parent_chunk_store = ParentChunkStore()
 milvus_manager = MilvusManager()
-milvus_writer = MilvusWriter(embedding_service=embedding_service, milvus_manager=milvus_manager)
+milvus_writer = MilvusWriter(
+    embedding_service=embedding_service, milvus_manager=milvus_manager
+)
 
 router = APIRouter()
 
@@ -53,6 +68,23 @@ def _remove_bm25_stats_for_filename(filename: str) -> None:
     )
     texts = [r.get("text") or "" for r in rows]
     embedding_service.increment_remove_documents(texts)
+
+
+async def _publish_upload_event(upload_id: str | None, event: dict):
+    if upload_id:
+        await upload_progress_bus.publish(upload_id, event)
+
+
+def _make_upload_progress_callback(
+    upload_id: str | None, loop: asyncio.AbstractEventLoop
+):
+    if not upload_id:
+        return None
+
+    def _callback(event: dict):
+        upload_progress_bus.publish_threadsafe(upload_id, event, loop)
+
+    return _callback
 
 
 @router.post("/auth/register", response_model=AuthResponse)
@@ -90,7 +122,9 @@ async def me(current_user: User = Depends(get_current_user)):
 
 
 @router.get("/sessions/{session_id}", response_model=SessionMessagesResponse)
-async def get_session_messages(session_id: str, current_user: User = Depends(get_current_user)):
+async def get_session_messages(
+    session_id: str, current_user: User = Depends(get_current_user)
+):
     """获取指定会话的所有消息"""
     try:
         messages = [
@@ -111,7 +145,10 @@ async def get_session_messages(session_id: str, current_user: User = Depends(get
 async def list_sessions(current_user: User = Depends(get_current_user)):
     """获取当前用户的所有会话列表"""
     try:
-        sessions = [SessionInfo(**item) for item in storage.list_session_infos(current_user.username)]
+        sessions = [
+            SessionInfo(**item)
+            for item in storage.list_session_infos(current_user.username)
+        ]
         sessions.sort(key=lambda x: x.updated_at, reverse=True)
         return SessionListResponse(sessions=sessions)
     except Exception as e:
@@ -119,7 +156,9 @@ async def list_sessions(current_user: User = Depends(get_current_user)):
 
 
 @router.delete("/sessions/{session_id}", response_model=SessionDeleteResponse)
-async def delete_session(session_id: str, current_user: User = Depends(get_current_user)):
+async def delete_session(
+    session_id: str, current_user: User = Depends(get_current_user)
+):
     """删除当前用户的指定会话"""
     try:
         deleted = storage.delete_session(current_user.username, session_id)
@@ -133,7 +172,9 @@ async def delete_session(session_id: str, current_user: User = Depends(get_curre
 
 
 @router.post("/chat", response_model=ChatResponse)
-async def chat_endpoint(request: ChatRequest, current_user: User = Depends(get_current_user)):
+async def chat_endpoint(
+    request: ChatRequest, current_user: User = Depends(get_current_user)
+):
     try:
         session_id = request.session_id or "default_session"
         resp = chat_with_agent(request.message, current_user.username, session_id)
@@ -160,13 +201,17 @@ async def chat_endpoint(request: ChatRequest, current_user: User = Depends(get_c
 
 
 @router.post("/chat/stream")
-async def chat_stream_endpoint(request: ChatRequest, current_user: User = Depends(get_current_user)):
+async def chat_stream_endpoint(
+    request: ChatRequest, current_user: User = Depends(get_current_user)
+):
     """跟 Agent 对话 (流式)"""
 
     async def event_generator():
         try:
             session_id = request.session_id or "default_session"
-            async for chunk in chat_with_agent_stream(request.message, current_user.username, session_id):
+            async for chunk in chat_with_agent_stream(
+                request.message, current_user.username, session_id
+            ):
                 yield chunk
         except Exception as e:
             error_data = {"type": "error", "content": str(e)}
@@ -188,6 +233,8 @@ async def list_documents(_: User = Depends(require_admin)):
     """获取已上传的文档列表（管理员）"""
     try:
         milvus_manager.init_collection()
+        if not milvus_manager.has_collection():
+            return DocumentListResponse(documents=[])
 
         results = milvus_manager.query(
             output_fields=["filename", "file_type"],
@@ -212,10 +259,41 @@ async def list_documents(_: User = Depends(require_admin)):
         raise HTTPException(status_code=500, detail=f"获取文档列表失败: {str(e)}")
 
 
+@router.get("/documents/upload/progress/{upload_id}")
+async def stream_upload_progress(upload_id: str, _: User = Depends(require_admin)):
+    async def event_generator():
+        queue = await upload_progress_bus.register(upload_id)
+        try:
+            while True:
+                event = await queue.get()
+                yield f"data: {json.dumps(event)}\n\n"
+                if event.get("type") in {"completed", "error"}:
+                    yield "data: [DONE]\n\n"
+                    break
+        finally:
+            upload_progress_bus.unregister(upload_id)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.post("/documents/upload", response_model=DocumentUploadResponse)
-async def upload_document(file: UploadFile = File(...), _: User = Depends(require_admin)):
+async def upload_document(
+    file: UploadFile = File(...),
+    upload_id: str | None = Query(default=None),
+    _: User = Depends(require_admin),
+):
     """上传文档并进行 embedding（管理员）"""
     try:
+        loop = asyncio.get_running_loop()
+        progress_callback = _make_upload_progress_callback(upload_id, loop)
         filename = file.filename or ""
         file_lower = filename.lower()
         if not filename:
@@ -225,12 +303,27 @@ async def upload_document(file: UploadFile = File(...), _: User = Depends(requir
             or file_lower.endswith((".docx", ".doc"))
             or file_lower.endswith((".xlsx", ".xls"))
         ):
-            raise HTTPException(status_code=400, detail="仅支持 PDF、Word 和 Excel 文档")
+            raise HTTPException(
+                status_code=400, detail="仅支持 PDF、Word 和 Excel 文档"
+            )
 
         os.makedirs(UPLOAD_DIR, exist_ok=True)
-        milvus_manager.init_collection()
+        logger.info("[Upload] start filename=%s upload_id=%s", filename, upload_id)
+        await _publish_upload_event(
+            upload_id,
+            {
+                "type": "progress",
+                "stage": "prepare",
+                "label": "准备上传",
+                "detail": filename,
+            },
+        )
 
         delete_expr = f'filename == "{filename}"'
+        await _publish_upload_event(
+            upload_id,
+            {"type": "progress", "stage": "cleanup", "label": "清理同名旧数据"},
+        )
         try:
             _remove_bm25_stats_for_filename(filename)
         except Exception:
@@ -248,34 +341,142 @@ async def upload_document(file: UploadFile = File(...), _: User = Depends(requir
         with open(file_path, "wb") as f:
             content = await file.read()
             f.write(content)
+        logger.info("[Upload] file saved filename=%s size=%d", filename, len(content))
+        await _publish_upload_event(
+            upload_id,
+            {
+                "type": "progress",
+                "stage": "saved",
+                "label": "文件已保存",
+                "detail": f"大小 {len(content)} 字节",
+            },
+        )
 
         try:
-            new_docs = loader.load_document(str(file_path), filename)
+            await _publish_upload_event(
+                upload_id,
+                {"type": "progress", "stage": "split", "label": "正在解析并切块"},
+            )
+            new_docs = await asyncio.to_thread(
+                loader.load_document, str(file_path), filename
+            )
         except Exception as doc_err:
             raise HTTPException(status_code=500, detail=f"文档处理失败: {doc_err}")
 
         if not new_docs:
             raise HTTPException(status_code=500, detail="文档处理失败，未能提取内容")
 
-        parent_docs = [doc for doc in new_docs if int(doc.get("chunk_level", 0) or 0) in (1, 2)]
-        leaf_docs = [doc for doc in new_docs if int(doc.get("chunk_level", 0) or 0) == 3]
+        parent_docs = [
+            doc for doc in new_docs if int(doc.get("chunk_level", 0) or 0) in (1, 2)
+        ]
+        leaf_docs = [
+            doc for doc in new_docs if int(doc.get("chunk_level", 0) or 0) == 3
+        ]
         if not leaf_docs:
-            raise HTTPException(status_code=500, detail="文档处理失败，未生成可检索叶子分块")
+            raise HTTPException(
+                status_code=500, detail="文档处理失败，未生成可检索叶子分块"
+            )
 
-        parent_chunk_store.upsert_documents(parent_docs)
-        milvus_writer.write_documents(leaf_docs)
+        l1_count = sum(
+            1 for doc in new_docs if int(doc.get("chunk_level", 0) or 0) == 1
+        )
+        l2_count = sum(
+            1 for doc in new_docs if int(doc.get("chunk_level", 0) or 0) == 2
+        )
+        logger.info(
+            "[Upload] split done filename=%s total=%d l1=%d l2=%d l3=%d",
+            filename,
+            len(new_docs),
+            l1_count,
+            l2_count,
+            len(leaf_docs),
+        )
+        await _publish_upload_event(
+            upload_id,
+            {
+                "type": "progress",
+                "stage": "split_done",
+                "label": "切块完成",
+                "detail": f"L1 {l1_count} / L2 {l2_count} / L3 {len(leaf_docs)}",
+            },
+        )
+
+        await _publish_upload_event(
+            upload_id,
+            {
+                "type": "progress",
+                "stage": "parent_chunks",
+                "label": "正在保存父级分块",
+                "detail": f"{len(parent_docs)} 个父级分块",
+            },
+        )
+        await asyncio.to_thread(parent_chunk_store.upsert_documents, parent_docs)
+        logger.info(
+            "[Upload] parent chunks saved filename=%s count=%d",
+            filename,
+            len(parent_docs),
+        )
+
+        await _publish_upload_event(
+            upload_id,
+            {
+                "type": "progress",
+                "stage": "vectorize",
+                "label": "开始向量化叶子分块",
+                "detail": f"{len(leaf_docs)} 个叶子分块",
+            },
+        )
+        await asyncio.to_thread(
+            milvus_writer.write_documents,
+            leaf_docs,
+            10,
+            progress_callback,
+        )
+        logger.info(
+            "[Upload] vectorization done filename=%s leaf_chunks=%d",
+            filename,
+            len(leaf_docs),
+        )
+
+        message = (
+            f"成功上传并处理 {filename}，叶子分块 {len(leaf_docs)} 个，"
+            f"父级分块 {len(parent_docs)} 个（存入 PostgreSQL）"
+        )
+        await _publish_upload_event(
+            upload_id,
+            {
+                "type": "completed",
+                "stage": "done",
+                "label": "上传完成",
+                "detail": message,
+            },
+        )
 
         return DocumentUploadResponse(
             filename=filename,
             chunks_processed=len(leaf_docs),
-            message=(
-                f"成功上传并处理 {filename}，叶子分块 {len(leaf_docs)} 个，"
-                f"父级分块 {len(parent_docs)} 个（存入 PostgreSQL）"
-            ),
+            message=message,
         )
-    except HTTPException:
+    except HTTPException as e:
+        if upload_id:
+            await _publish_upload_event(
+                upload_id,
+                {
+                    "type": "error",
+                    "stage": "failed",
+                    "label": "上传失败",
+                    "detail": str(e.detail),
+                },
+            )
         raise
     except Exception as e:
+        logger.exception(
+            "[Upload] failed filename=%s upload_id=%s", file.filename or "", upload_id
+        )
+        await _publish_upload_event(
+            upload_id,
+            {"type": "error", "stage": "failed", "label": "上传失败", "detail": str(e)},
+        )
         raise HTTPException(status_code=500, detail=f"文档上传失败: {str(e)}")
 
 
@@ -292,7 +493,9 @@ async def delete_document(filename: str, _: User = Depends(require_admin)):
 
         return DocumentDeleteResponse(
             filename=filename,
-            chunks_deleted=result.get("delete_count", 0) if isinstance(result, dict) else 0,
+            chunks_deleted=result.get("delete_count", 0)
+            if isinstance(result, dict)
+            else 0,
             message=f"成功删除文档 {filename} 的向量数据（本地文件已保留）",
         )
     except Exception as e:
